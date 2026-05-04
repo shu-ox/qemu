@@ -5,9 +5,9 @@
 #include "qemu/module.h"
 #include "qemu/sockets.h"
 #include "qemu/cutils.h"
+#include "qemu/units.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/pci/pci_device.h"
-#include "system/hostmem.h"
 #include "system/memory.h"
 #include "qom/object.h"
 
@@ -26,6 +26,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(OxcorePciState, OXCORE_PCI)
 
 #define OXCORE_PCI_IPC_MAGIC 0x4f585043u
 #define OXCORE_PCI_IPC_VERSION 1u
+#define OXCORE_PCI_DEFAULT_HOSTMEM_PHYS_BASE 0x400000000ULL
+#define OXCORE_PCI_DEFAULT_HOSTMEM_SIZE (16ULL * GiB)
 
 typedef enum OxcorePciIpcOp {
     OXCORE_PCI_IPC_OP_HELLO = 1,
@@ -53,7 +55,7 @@ typedef enum OxcorePciIpcStatus {
 } OxcorePciIpcStatus;
 
 #define OXCORE_PCI_IPC_CAP_BAR0 (1ULL << 0)
-#define OXCORE_PCI_IPC_CAP_MEMFD (1ULL << 1)
+#define OXCORE_PCI_IPC_CAP_BACKEND_FPGA (1ULL << 9)
 
 typedef struct OxcorePciIpcReq {
     uint32_t magic;
@@ -86,13 +88,18 @@ struct OxcorePciState {
     PCIDevice parent_obj;
 
     MemoryRegion bar0;
-    MemoryRegion *bar4;
-    HostMemoryBackend *hostmem;
+    MemoryRegion bar4;
 
     char *socket_path;
     uint32_t timeout_ms;
     uint32_t seq;
     uint64_t caps;
+    uint64_t hostmem_phys_base;
+    uint64_t hostmem_size;
+    void *hostmem_map_base;
+    size_t hostmem_map_size;
+    uint8_t *hostmem_ptr;
+    int hostmem_fd;
     int ipc_fd;
 };
 
@@ -384,39 +391,90 @@ static bool oxcore_pci_hello(OxcorePciState *s, Error **errp)
         error_setg(errp, "OxCore IPC backend does not support BAR0");
         return false;
     }
+    if (!(rsp.data & OXCORE_PCI_IPC_CAP_BACKEND_FPGA)) {
+        error_setg(errp, "OxCore PCI requires the FPGA backend");
+        return false;
+    }
     s->caps = rsp.data;
     return true;
 }
 
-static bool oxcore_pci_attach_mem(OxcorePciState *s, Error **errp)
+static void oxcore_pci_close_hostmem(OxcorePciState *s)
 {
-    OxcorePciIpcReq req = {
-        .op = OXCORE_PCI_IPC_OP_ATTACH_MEM,
-        .aux = memory_region_size(s->bar4),
-    };
-    OxcorePciIpcRsp rsp = {};
+    if (s->hostmem_map_base) {
+        munmap(s->hostmem_map_base, s->hostmem_map_size);
+        s->hostmem_map_base = NULL;
+    }
+    s->hostmem_map_size = 0;
+    s->hostmem_ptr = NULL;
+    if (s->hostmem_fd >= 0) {
+        qemu_close(s->hostmem_fd);
+        s->hostmem_fd = -1;
+    }
+}
+
+static bool oxcore_pci_open_hostmem(OxcorePciState *s, Error **errp)
+{
+    long page_size;
+    uint64_t page_mask;
+    uint64_t map_phys_base;
+    uint64_t page_offset;
+    size_t map_size;
     int fd;
+    void *map;
 
-    if (!(s->caps & OXCORE_PCI_IPC_CAP_MEMFD)) {
-        error_setg(errp, "OxCore IPC backend does not support memfd BAR4");
+    if (s->hostmem_size == 0) {
+        error_setg(errp, "hostmem-size must be non-zero");
+        return false;
+    }
+    if (s->hostmem_size > SIZE_MAX) {
+        error_setg(errp, "hostmem-size 0x%" PRIx64 " exceeds size_t",
+                   s->hostmem_size);
         return false;
     }
 
-    fd = memory_region_get_fd(s->bar4);
-    if (fd < 0) {
+    page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0 || (page_size & (page_size - 1)) != 0) {
+        error_setg(errp, "invalid host page size: %ld", page_size);
+        return false;
+    }
+
+    page_mask = (uint64_t)page_size - 1;
+    map_phys_base = s->hostmem_phys_base & ~page_mask;
+    page_offset = s->hostmem_phys_base - map_phys_base;
+    if (s->hostmem_size > SIZE_MAX - page_offset) {
         error_setg(errp,
-                   "memdev must be fd-backed; use memory-backend-memfd or "
-                   "memory-backend-file with share=on");
+                   "hostmem mmap size overflow: base=0x%" PRIx64
+                   " size=0x%" PRIx64,
+                   s->hostmem_phys_base, s->hostmem_size);
         return false;
     }
-    if (memory_region_size(s->bar4) == 0) {
-        error_setg(errp, "memdev size must be non-zero");
+    map_size = (size_t)(s->hostmem_size + page_offset);
+
+    fd = open("/dev/mem", O_RDWR | O_SYNC);
+    if (fd < 0) {
+        error_setg_errno(errp, errno, "failed to open /dev/mem");
         return false;
     }
 
-    if (!oxcore_pci_ipc_xfer_ok(s, &req, fd, &rsp, errp)) {
+    map = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+               (off_t)map_phys_base);
+    if (map == MAP_FAILED) {
+        error_setg_errno(errp, errno,
+                         "failed to mmap /dev/mem at phys=0x%" PRIx64
+                         " size=0x%zx",
+                         map_phys_base, map_size);
+        qemu_close(fd);
         return false;
     }
+
+    s->hostmem_fd = fd;
+    s->hostmem_map_base = map;
+    s->hostmem_map_size = map_size;
+    s->hostmem_ptr = (uint8_t *)map + page_offset;
+    memory_region_init_ram_device_ptr(&s->bar4, OBJECT(s),
+                                      "oxcore-pci-bar4-hostmem",
+                                      s->hostmem_size, s->hostmem_ptr);
     return true;
 }
 
@@ -442,29 +500,16 @@ static void oxcore_pci_realize(PCIDevice *pdev, Error **errp)
                           "oxcore-pci-bar0", OXCORE_PCI_BAR0_SIZE);
     pci_register_bar(pdev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->bar0);
 
-    if (s->hostmem) {
-        if (host_memory_backend_is_mapped(s->hostmem)) {
-            error_setg(errp, "can't use already busy memdev: %s",
-                       object_get_canonical_path_component(OBJECT(s->hostmem)));
-            qemu_close(s->ipc_fd);
-            s->ipc_fd = -1;
-            return;
-        }
-
-        s->bar4 = host_memory_backend_get_memory(s->hostmem);
-        host_memory_backend_set_mapped(s->hostmem, true);
-        if (!oxcore_pci_attach_mem(s, errp)) {
-            host_memory_backend_set_mapped(s->hostmem, false);
-            qemu_close(s->ipc_fd);
-            s->ipc_fd = -1;
-            return;
-        }
-        pci_register_bar(pdev, 4,
-                         PCI_BASE_ADDRESS_SPACE_MEMORY |
-                         PCI_BASE_ADDRESS_MEM_PREFETCH |
-                         PCI_BASE_ADDRESS_MEM_TYPE_64,
-                         s->bar4);
+    if (!oxcore_pci_open_hostmem(s, errp)) {
+        qemu_close(s->ipc_fd);
+        s->ipc_fd = -1;
+        return;
     }
+    pci_register_bar(pdev, 4,
+                     PCI_BASE_ADDRESS_SPACE_MEMORY |
+                     PCI_BASE_ADDRESS_MEM_PREFETCH |
+                     PCI_BASE_ADDRESS_MEM_TYPE_64,
+                     &s->bar4);
 }
 
 static void oxcore_pci_exit(PCIDevice *pdev)
@@ -484,9 +529,7 @@ static void oxcore_pci_exit(PCIDevice *pdev)
         qemu_close(s->ipc_fd);
         s->ipc_fd = -1;
     }
-    if (s->hostmem) {
-        host_memory_backend_set_mapped(s->hostmem, false);
-    }
+    oxcore_pci_close_hostmem(s);
 }
 
 static void oxcore_pci_reset(DeviceState *dev)
@@ -511,13 +554,17 @@ static void oxcore_pci_instance_init(Object *obj)
     OxcorePciState *s = OXCORE_PCI(obj);
 
     s->ipc_fd = -1;
+    s->hostmem_fd = -1;
 }
 
 static const Property oxcore_pci_properties[] = {
     DEFINE_PROP_STRING("socket-path", OxcorePciState, socket_path),
     DEFINE_PROP_UINT32("timeout-ms", OxcorePciState, timeout_ms, 5000),
-    DEFINE_PROP_LINK("memdev", OxcorePciState, hostmem, TYPE_MEMORY_BACKEND,
-                     HostMemoryBackend *),
+    DEFINE_PROP_UINT64("hostmem-phys-base", OxcorePciState,
+                       hostmem_phys_base,
+                       OXCORE_PCI_DEFAULT_HOSTMEM_PHYS_BASE),
+    DEFINE_PROP_SIZE("hostmem-size", OxcorePciState, hostmem_size,
+                     OXCORE_PCI_DEFAULT_HOSTMEM_SIZE),
 };
 
 static void oxcore_pci_class_init(ObjectClass *klass, const void *data)
